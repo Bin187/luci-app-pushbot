@@ -1,0 +1,93 @@
+name: Build PushBot for ImmortalWrt 25.12.2 filogic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SDK_VERSION: "25.12.2"
+      TARGET: "mediatek/filogic"
+      ARCH: "aarch64_cortex-a53"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget zstd ccache
+
+      - name: Download ImmortalWrt SDK
+        run: |
+          BASE="https://downloads.immortalwrt.org/releases/${SDK_VERSION}/targets/${TARGET}"
+          echo "Trying SDK download..."
+          wget -q "${BASE}/" -O index.html || true
+          SDK_FILE=$(python3 - <<'PY'
+import re
+html=open('index.html',encoding='utf-8',errors='ignore').read()
+m=re.findall(r'href="([^"]*sdk[^"]*\.tar\.(?:zst|xz))"',html,re.I)
+print(m[0].split('/')[-1] if m else '')
+PY
+)
+          if [ -z "$SDK_FILE" ]; then
+            for f in \
+              "immortalwrt-sdk-${SDK_VERSION}-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst" \
+              "immortalwrt-sdk-${SDK_VERSION}-mediatek-filogic.Linux-x86_64.tar.zst" ; do
+                if wget -q "${BASE}/${f}"; then SDK_FILE="$f"; break; fi
+            done
+          fi
+          echo "Using SDK: ${SDK_FILE}"
+          [ -n "$SDK_FILE" ] && wget -q "${BASE}/${SDK_FILE}"
+          ls -lh *.tar.* || { echo "SDK download failed"; exit 1; }
+          tar --zstd -xf *.tar.zst 2>/dev/null || tar -xf *.tar.*
+          mv immortalwrt-sdk-* sdk
+          echo "SDK_DIR=$(pwd)/sdk" >> "$GITHUB_ENV"
+
+      - name: Prepare feeds and source
+        run: |
+          cd "$SDK_DIR"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          mkdir -p package/pushbot
+          cp -a "$GITHUB_WORKSPACE/." package/pushbot/
+          find . -name 'luci.mk' -type f | while read f; do
+            sed -i 's/^LUCI_MINIFY_UT?=1/LUCI_MINIFY_UT?=0/; s/LUCI_MINIFY_UT:=1/LUCI_MINIFY_UT:=0/' "$f"
+          done
+          echo "CONFIG_PACKAGE_luci-app-pushbot=m" >> .config
+          echo "CONFIG_PACKAGE_luci-i18n-pushbot-zh-cn=m" >> .config
+          make defconfig
+
+      - name: Build packages
+        run: |
+          cd "$SDK_DIR"
+          make package/pushbot/luci-app-pushbot/compile V=s || true
+          make package/pushbot/luci-i18n-pushbot-zh-cn/compile V=s || true
+          if [ ! -f bin/packages/*/base/luci-app-pushbot-*.apk ]; then
+            make package/luci-app-pushbot/compile V=s || true
+            make package/luci-i18n-pushbot-zh-cn/compile V=s || true
+          fi
+          find bin/packages -name '*.apk' -exec ls -l {} \;
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          find "$SDK_DIR/bin/packages" -name 'luci-app-pushbot-*.apk' -exec cp {} out/ \;
+          find "$SDK_DIR/bin/packages" -name 'luci-i18n-pushbot-zh-cn-*.apk' -exec cp {} out/ \;
+          ls -la out/
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: pushbot-25.12.2-filogic-a53-apk
+          path: out/*.apk
+          retention-days: 30
